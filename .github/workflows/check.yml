@@ -1,138 +1,99 @@
 name: VPN Gate Node Check
-
-# 模板仓库默认不自动运行；Fork 后如需定时更新，取消下方 schedule 两行的 # 注释即可。
-# 额度建议：Cloudflare Workers 免费日额 10 万次，设每 2~4 小时一次（如 '0 */2 * * *'），
-# 单次检测约消耗 150~200 次请求（全天仅占 ~2%）；仓库连续 60 天无提交会自动暂停定时任务。
-
 on:
-  # schedule:
-  #   - cron: '0 */2 * * *'
+  schedule:
+    - cron: '17 */2 * * *'
   workflow_dispatch:
     inputs:
       max_nodes:
-        description: '最多检测多少个节点（默认 150 保护 CF 免费额度，0 = 全部）'
-        required: false
+        description: Maximum candidates
         default: '150'
       concurrency:
-        description: '并发数（建议 16–24，过高易触发 Worker 限流）'
-        required: false
-        default: '20'
+        description: Concurrent checks
+        default: '16'
       timeout:
-        description: '单节点检测超时（秒）'
-        required: false
+        description: Check timeout in seconds
         default: '25'
-
+  push:
+    branches: [main]
+    paths: ['.github/workflows/check.yml']
 permissions:
   contents: read
-  pages: write
-  id-token: write
-
 concurrency:
   group: gate-check
   cancel-in-progress: false
-
 jobs:
   check:
+    if: github.repository == 'deep-ally/gate' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Validate worker secret
+      - run: python -m pip install -r requirements.txt
+      - name: Check public VPN Gate SSTP exits
         env:
           DOMAIN: ${{ secrets.DOMAIN }}
-        run: |
-          if [ -z "${DOMAIN}" ]; then
-            echo "::error::未配置检测地址。请在仓库 Settings → Secrets and variables → Actions 中新增 Secret：DOMAIN（只填 Worker 的 host，例如 abc.workers.dev）"
-            exit 1
-          fi
-          echo "检测域名已配置：${DOMAIN}"
-
-      - name: Run pipeline
-        env:
-          CHECK_WORKER: "https://${{ secrets.DOMAIN }}/check?sstp=vpn:vpn@"
-          CHECK_CONCURRENCY: ${{ github.event.inputs.concurrency || '20' }}
-          CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
-          MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '150' }}
+          VPNGATE_API: https://www.vpngate.net/api/iphone/
+          CHECK_CONCURRENCY: ${{ inputs.concurrency || '16' }}
+          CHECK_TIMEOUT: ${{ inputs.timeout || '25' }}
+          MAX_CHECK_NODES: ${{ inputs.max_nodes || '150' }}
+          EDGE_HOSTS: eg.ipit.eu.org:443
+          PROBE_EDGES: '0'
+          EDGE_PER_NODE: '1'
           CHECK_RETRIES: '1'
-          EDGE_PER_NODE: '3'
-          MIN_SUCCESS_RATIO: '0'
-        run: python vpngate.py
-
-      - name: Ensure GitHub Pages is enabled
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: python
         run: |
-          set -u
-          api="https://api.github.com/repos/${GITHUB_REPOSITORY}/pages"
-          auth=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json")
-
-          status=$(curl -sS -o /tmp/pages.json -w '%{http_code}' "${auth[@]}" "${api}")
-          echo "GET ${api} -> ${status}"
-
-          if [ "${status}" = "200" ]; then
-            echo "GitHub Pages 已启用"
-            exit 0
-          fi
-
-          if [ "${status}" = "404" ]; then
-            # 创建站点必须用 POST，且 workflow 构建类型不接受 source 字段
-            create=$(curl -sS -o /tmp/pages-create.json -w '%{http_code}' -X POST \
-              "${auth[@]}" -H "Content-Type: application/json" \
-              -d '{"build_type":"workflow"}' "${api}")
-            echo "POST ${api} -> ${create}"
-            case "${create}" in
-              201|204|409)
-                echo "GitHub Pages 已启用（或已存在），等待生效"
-                sleep 10
-                exit 0
-                ;;
-              *)
-                echo "::error::自动启用 Pages 失败（HTTP ${create}）。请打开仓库 Settings → Pages，把 Source 选为 GitHub Actions，然后重新运行本工作流。"
-                cat /tmp/pages-create.json 2>/dev/null || true
-                exit 1
-                ;;
-            esac
-          fi
-
-          echo "::error::查询 Pages 状态失败（HTTP ${status}），请检查仓库 Pages 设置或工作流权限。"
-          cat /tmp/pages.json 2>/dev/null || true
-          exit 1
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v6
-
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v5
+          import os, sys, threading, time, requests
+          sys.path.insert(0, os.getcwd())
+          import vpngate
+          from pathlib import Path
+          origin = 'https://' + os.environ['DOMAIN']
+          assert origin == 'https://ge.ipit.eu.org'
+          class GateAuth(requests.auth.AuthBase):
+              lock = threading.Lock()
+              expires = 0
+              def __call__(self, req):
+                  if not req.url.startswith(origin + '/check?'):
+                      raise ValueError('Unexpected target')
+                  with self.lock:
+                      if time.monotonic() >= self.expires:
+                          r = requests.get(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + requests.utils.quote(origin, safe=''), headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}, timeout=15)
+                          r.raise_for_status()
+                          self.auth = 'Bearer ' + r.json()['value']
+                          self.expires = time.monotonic() + 180
+                      req.headers['Authorization'] = self.auth
+                  return req
+          check = vpngate.check_all
+          def authorized(nodes, session, cfg):
+              session.auth = GateAuth()
+              probe = session.get(origin + '/check?sstp=invalid', timeout=15, allow_redirects=False)
+              if probe.status_code != 400:
+                  raise RuntimeError('Worker authentication check returned ' + str(probe.status_code))
+              return check(nodes, session, cfg)
+          vpngate.check_all = authorized
+          vpngate.main()
+          rows = Path('public/nodes.txt').read_text().splitlines()
+          assert rows and all('$sstp://vpn:vpn@' in row and '.opengw.net:' in row for row in rows)
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: public
-
   deploy:
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - name: Wait for artifact propagation
-        run: sleep 5
-
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v5
-
-      - name: Show site URL
-        run: |
-          echo "订阅地址：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/nodes.txt"
-          echo "仪表盘：  https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
+      - uses: actions/deploy-pages@v5
+        id: deploy
